@@ -13,7 +13,15 @@ Python package under `src/notegrabber/`:
 - `cli.py` — command-line interface.
 - `analyzer.py` — audio analysis backends and heatmap generation.
 - `midi.py` — minimal Standard MIDI File writer.
-- `separator.py` — stem separation (split a mix into vocals/drums/bass/other WAVs). Thin, backend-swappable wrapper over the `demucs-onnx` package (HT-Demucs via pure numpy + onnxruntime, no PyTorch; model auto-downloads on first use). Optional `[separate]` extra; graceful "install the extra" error when missing. Output stems feed straight into `analyze`.
+- `separator.py` — stem separation (split a mix into vocals/drums/bass/other WAVs). Optional `[separate]` extra, with a graceful "install the extra" error when it's missing. Output stems feed straight into `analyze`. Two pipelines (issue #93):
+  - **`demucs`** (default): one HT-Demucs model via the `demucs-onnx` package for every stem.
+  - **`vocals-first`**: the MDX vocal model (`mdx.py`) splits vocals/band, then Demucs (`htdemucs_6s` by default) splits only the band. Demucs's own residual vocal stem is never requested, `band` is opt-in, and a vocals/band-only request skips Demucs.
+  - **Empty-stem check** (`assess_stem_levels`): each stem's loud-passage level (95th-percentile 100 ms RMS) is compared against the mix, with a -30 dB relative threshold and a -60 dBFS absolute floor. Unreadable stems are never classed empty. The library keeps empty stems by default (`drop_empty=False`); the CLI drops them unless `--keep-empty`.
+- `mdx.py` — torch-free MDX-Net runner (numpy STFT + onnxruntime), a port of UVR / `audio-separator`'s MDX inference for `Kim_Vocal_2.onnx`.
+  - **Parity:** verified to match `audio-separator` 0.49.1 to float precision up to a gain. `audio-separator` peak-normalises each output file; we keep the mix's scale, so vocals + band = mix.
+  - **Model download:** once into `~/.cache/notegrabber/models/` (`NOTEGRABBER_MODEL_DIR` overrides), SHA-256-verified, via a temp file.
+  - **ORT settings:** the memory-pattern planner and CPU arena are disabled. That halves peak RSS (2.55 → 1.3 GB) at the same speed.
+  - **Parameters** in `MDX_MODELS` come from UVR's `model_data.json`. Add more MDX models there.
 - `midi_render.py` — renders MIDI to WAV with TiMidity++ when it is on PATH (`render_midi_to_wav`); shared by the GUI's edited-MIDI preview. Degrades gracefully when TiMidity++ is missing.
 - `gui/` — PySide6 standalone GUI app. Key modules:
   - `main_window.py` — app shell: playback/playhead sync, note editing, analysis/preview orchestration.
@@ -35,6 +43,7 @@ notegrabber analyze input.wav --out output.mid
 notegrabber analyze input.wav --out output.mid --heatmap heatmap.json --backend cqt
 notegrabber analyze input.wav --out output.mid --heatmap heatmap.json --backend basic-pitch
 notegrabber separate input.mp3 --out-dir stems/ --stems bass,vocals
+notegrabber separate input.mp3 --out-dir stems/ --pipeline vocals-first   # Kim_Vocal_2 -> htdemucs_6s
 notegrabber gui
 notegrabber-gui
 ```
@@ -89,6 +98,26 @@ Notes:
 
 ## Test workflow
 
+### Local environment (this machine)
+
+On the maintainer's laptop the project environment is the **Python 3.10 user site, `~/.local/lib/python3.10/site-packages`**. It holds `onnxruntime`, `librosa`, `PySide6`, `basic_pitch` (with `tflite_runtime`), `demucs_onnx`, `pytest`, and an editable install of this repo. Use it; do not build a fresh venv.
+
+- **Do not use `python3` / `/usr/bin/python3`.** Ubuntu was upgraded to 24.04, so that is now Python 3.12 and sees none of these packages. The `~/.local/bin/notegrabber*` and `~/.local/bin/pytest` launchers still have a `#!/usr/bin/python3` shebang, so they are broken too.
+- **Reach the site through a Python 3.10 interpreter.** The `agents` conda env provides one and picks the user site up automatically (no activation needed): `PY=~/miniconda3/envs/agents/bin/python`.
+- **A fresh venv will not install.** `basic-pitch` pins `tensorflow<2.15.1` on Linux, and those wheels are no longer on PyPI, so `pip install -r requirements-dev.txt` fails in a new environment.
+- **The upgrade dropped some system Python packages.** `cffi` (needed by `soundfile`/`demucs_onnx`) and `msgpack` (needed by `librosa`) were reinstalled with `$PY -m pip install --user cffi msgpack`. If an import fails with a missing module, run `$PY -m pip check` and reinstall only what this project needs, with `--user`.
+
+```bash
+PY=~/miniconda3/envs/agents/bin/python
+NOTEGRABBER_BIN="$PY -m notegrabber.cli" QT_QPA_PLATFORM=offscreen $PY -m pytest -q   # full suite
+$PY -m notegrabber.cli separate oxi.wav --out-dir stems/                             # CLI
+$PY -m notegrabber.cli gui oxi.wav                                                   # GUI
+```
+
+`NOTEGRABBER_BIN` is `shlex`-split by `tests/helpers.py`, so a multi-word command works.
+
+### Generic install
+
 Install dev dependencies:
 
 ```bash
@@ -102,7 +131,7 @@ Run tests:
 NOTEGRABBER_BIN=notegrabber python3 -m pytest -q
 ```
 
-Current expected result: **520 passed** when optional ML and PySide6 GUI dependencies are installed. (Stem-separation tests mock `demucs_onnx`, so they run without downloading the model.)
+Current expected result: **563 passed** when optional ML and PySide6 GUI dependencies are installed. (Stem-separation tests mock `demucs_onnx` and the MDX vocal stage, so they run without downloading any model. `test_mdx.py` pins the numpy MDX wrapper with a fake ONNX session; `test_vocals_first.py` covers the two-stage pipeline, the empty-stem check and the CLI flags.)
 
 Quick GUI manual check:
 
