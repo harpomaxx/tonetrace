@@ -26,6 +26,7 @@ Tuning flags:
 
 ```bash
 notegrabber separate song.mp3 --out-dir stems/ --stems bass,vocals
+notegrabber separate song.mp3 --out-dir stems/ --pipeline vocals-first
 ```
 
 Split a mix into per-instrument stem WAVs (`vocals`, `drums`, `bass`, `other`;
@@ -35,6 +36,20 @@ model auto-downloads on first use. Install the opt-in extra with
 `pip install '.[separate]'`. Each stem is a plain WAV you can pass to
 `notegrabber analyze`. High quality but roughly real-time on CPU. This is a
 CLI-first spike; GUI integration is future work.
+
+- **Vocals-first pipeline** (`--pipeline vocals-first`): the UVR-style two-stage
+  split.
+  - The MDX-Net model Kim_Vocal_2 takes the vocals.
+  - HT-Demucs (`htdemucs_6s`) splits the remaining band into drums, bass,
+    guitar, piano and other.
+  - It gives cleaner vocals and instruments than one model for everything.
+  - The MDX model runs through our own numpy + onnxruntime port of UVR's
+    inference, still with no PyTorch. It matches `audio-separator` to float
+    precision, apart from `audio-separator`'s output peak normalisation.
+- **Empty-stem check**: each stem's loud-passage level is compared with the mix.
+  Near-silent bleed stems (e.g. a piano stem on a song without piano) are
+  reported and removed. `--keep-empty` keeps them, and `--empty-threshold-db`
+  tunes the threshold.
 
 ## Heatmap JSON
 

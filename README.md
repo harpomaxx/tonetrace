@@ -195,9 +195,21 @@ notegrabber analyze input.wav --out output.mid --heatmap heatmap.json --backend 
 
 ### Stem separation
 
-Split a mix into per-instrument stems, then transcribe the one you want. Uses
-HT-Demucs via ONNX (pure numpy + onnxruntime, **no PyTorch**); the ~166 MB model
-auto-downloads on first use.
+Split a mix into per-instrument stems, then transcribe the one you want.
+Everything runs on ONNX (pure numpy + onnxruntime, **no PyTorch**), and models
+auto-download on first use. There are two pipelines:
+
+- **`demucs`** (default): one HT-Demucs model (~166 MB) produces every stem,
+  vocals included.
+- **`vocals-first`**: two models run in sequence, the workflow Ultimate Vocal
+  Remover users run.
+  1. The MDX-Net model **Kim_Vocal_2** (~67 MB) splits the mix into vocals and
+     "band".
+  2. HT-Demucs (**htdemucs_6s** by default) splits only the band into drums,
+     bass, guitar, piano and other.
+
+  Kim_Vocal_2 gives cleaner vocals than Demucs, and Demucs separates the
+  instruments better once the voice is gone. It takes longer (see below).
 
 ```bash
 pip install 'notegrabber[separate]'   # opt-in extra (not in [gui])
@@ -205,16 +217,45 @@ pip install 'notegrabber[separate]'   # opt-in extra (not in [gui])
 # Split into vocals / drums / bass / other:
 notegrabber separate song.mp3 --out-dir stems/
 
+# Vocals-first: vocals, drums, bass, guitar, piano, other:
+notegrabber separate song.mp3 --out-dir stems/ --pipeline vocals-first
+
 # Only the stems you need, then transcribe one:
 notegrabber separate song.mp3 --out-dir stems/ --stems bass,vocals
-notegrabber analyze stems/song/bass.wav --out bass.mid --backend basic-pitch
+notegrabber analyze stems/bass.wav --out bass.mid --backend basic-pitch
 ```
 
-`--model htdemucs_6s` adds `guitar` and `piano` stems (heavier; the piano stem is
-weaker). Separation is high quality but not fast — expect roughly real-time on
-CPU, so a 4-minute song takes a few minutes. A **live spinner with an elapsed
-timer and a rough ETA** (on stderr) shows it is working (e.g.
-`separating song.mp3   12.3s / ~40s`), followed by a tidy per-stem summary; the
+`--model htdemucs_6s` adds `guitar` and `piano` stems to the `demucs` pipeline
+(heavier; the piano stem is weaker). With `--pipeline vocals-first`:
+
+- `--model` picks the Demucs model used on the band.
+- `--stems vocals` (or `vocals,band`) runs only the vocal model.
+- Add `band` to `--stems` to keep the vocal-free mix itself.
+
+The Kim_Vocal_2 model is cached in `~/.cache/notegrabber/models/`. Set
+`NOTEGRABBER_MODEL_DIR` to put it elsewhere.
+
+**Empty-stem check.** A stem for an instrument the song doesn't have is not
+silent: it holds low-level bleed. After separating, each stem's loud passages
+are compared with the mix's.
+
+- **What counts as empty:** a stem more than 30 dB below the mix, or below
+  -60 dBFS.
+- **What happens to it:** it's reported and removed. The summary shows each
+  stem's level, e.g. `bass  (-3 dB vs mix)`.
+- **Flags:** `--keep-empty` keeps every stem; `--empty-threshold-db 40` makes
+  the check stricter.
+- **Parts that play only briefly** (a solo, a single section) still count as
+  content, because the check uses the loud passages, not the average.
+
+Separation is high quality but not fast. Expect roughly real time on CPU for
+`demucs`, so a 4-minute song takes a few minutes. The Kim_Vocal_2 stage of
+`vocals-first` takes about as long again: on a 4-core laptop a 59 s song took
+126 s for vocals and 150 s for the band split. The vocal stage peaks at about
+1.5 GB of RAM. A **live spinner with an elapsed timer, the current stage and a
+rough ETA** (on stderr) shows it is working (e.g.
+`separating song.mp3 · vocals (Kim_Vocal_2) 3/15   12.3s / ~150s`), followed
+by a tidy per-stem summary; the
 stem file paths are printed on stdout (one per line) for scripting. The ETA is an
 estimate from the audio length — it over-predicts on a GPU. Pass `--quiet` to
 suppress the progress display. A GPU (`pip install onnxruntime-gpu`) makes it

@@ -15,11 +15,19 @@ from .analyzer import (
     wav_duration_seconds,
 )
 from .separator import (
+    BAND_STEM,
+    DEFAULT_EMPTY_THRESHOLD_DB,
+    DEFAULT_PIPELINE,
+    DEFAULT_PIPELINE_MODELS,
     DEFAULT_SEGMENT_SECONDS,
-    DEFAULT_SEPARATION_MODEL,
+    DEFAULT_VOCAL_MODEL,
+    MDX_MODELS,
+    PIPELINE_VOCALS_FIRST,
     SEPARATION_MODELS,
+    SEPARATION_PIPELINES,
     estimate_separation_seconds,
     read_audio_duration,
+    resolve_pipeline_model,
     separate_stems,
 )
 
@@ -75,22 +83,62 @@ def build_parser() -> argparse.ArgumentParser:
         "separate",
         help="split a mix into per-instrument stem WAVs (vocals/drums/bass/other)",
         description=(
-            "Separate an audio file into stems using HT-Demucs (ONNX, no PyTorch). "
-            "Each stem is a WAV you can transcribe with `notegrabber analyze`. "
-            "Install with `python3 -m pip install -e '.[separate]'`."
+            "Separate an audio file into stems (ONNX, no PyTorch). The default 'demucs' "
+            "pipeline runs one HT-Demucs model for every stem; 'vocals-first' splits the "
+            "vocals off with the MDX-Net model Kim_Vocal_2 and then runs HT-Demucs "
+            "(htdemucs_6s) on the remaining band, which gives cleaner vocals and "
+            "instruments. Near-silent stems are reported and removed. Each stem is a WAV "
+            "you can transcribe with `notegrabber analyze`. Install with "
+            "`python3 -m pip install -e '.[separate]'`."
         ),
     )
     separate_parser.add_argument("input_audio", type=Path, help="input audio file to separate")
     separate_parser.add_argument("--out-dir", required=True, type=Path, help="output directory for the stem WAV files")
     separate_parser.add_argument(
+        "--pipeline",
+        choices=SEPARATION_PIPELINES,
+        default=DEFAULT_PIPELINE,
+        help=(
+            f"separation pipeline (default: {DEFAULT_PIPELINE}); '{PIPELINE_VOCALS_FIRST}' runs the "
+            "MDX vocal model first, then Demucs on the band"
+        ),
+    )
+    separate_parser.add_argument(
         "--model",
         choices=tuple(SEPARATION_MODELS),
-        default=DEFAULT_SEPARATION_MODEL,
-        help=f"separation model (default: {DEFAULT_SEPARATION_MODEL}); htdemucs_6s adds guitar/piano but is heavier",
+        default=None,
+        help=(
+            "HT-Demucs model (default: "
+            + ", ".join(f"{m} for {p}" for p, m in DEFAULT_PIPELINE_MODELS.items())
+            + "); htdemucs_6s adds guitar/piano but is heavier"
+        ),
+    )
+    separate_parser.add_argument(
+        "--vocal-model",
+        choices=tuple(MDX_MODELS),
+        default=DEFAULT_VOCAL_MODEL,
+        help=f"MDX-Net vocal model for the {PIPELINE_VOCALS_FIRST} pipeline (default: {DEFAULT_VOCAL_MODEL})",
     )
     separate_parser.add_argument(
         "--stems",
-        help="comma-separated subset of stems to write (default: all stems the model produces)",
+        help=(
+            "comma-separated subset of stems to write (default: all stems the pipeline produces; "
+            f"with {PIPELINE_VOCALS_FIRST}, add '{BAND_STEM}' to also keep the vocal-free mix)"
+        ),
+    )
+    separate_parser.add_argument(
+        "--keep-empty",
+        action="store_true",
+        help="keep stems the empty-stem check flags as near-silent (default: remove them)",
+    )
+    separate_parser.add_argument(
+        "--empty-threshold-db",
+        type=float,
+        default=DEFAULT_EMPTY_THRESHOLD_DB,
+        help=(
+            "a stem counts as empty when its loud passages are more than this many dB below "
+            f"the mix's (default: {DEFAULT_EMPTY_THRESHOLD_DB:g}); lower it to keep quieter stems"
+        ),
     )
     separate_parser.add_argument(
         "--precision",
@@ -204,8 +252,11 @@ _STEM_ICONS = {
 }
 
 
-def _run_with_spinner(work, *, label: str, stream, eta_seconds: float | None = None) -> object:
+def _run_with_spinner(work, *, label, stream, eta_seconds: float | None = None) -> object:
     """Run ``work()`` on a thread while animating a spinner + elapsed timer.
+
+    ``label`` is a string, or a zero-argument callable re-read every frame so the
+    work can report which stage it is in.
 
     When ``eta_seconds`` is given, the spinner shows ``elapsed / ~eta`` and, if
     the run overruns the estimate, switches to a ``finishing…`` note. Returns the
@@ -246,9 +297,11 @@ def _run_with_spinner(work, *, label: str, stream, eta_seconds: float | None = N
                 timing = f"{elapsed:5.1f}s / ~{eta_seconds:.0f}s"
             else:
                 timing = f"{elapsed:5.1f}s / ~{eta_seconds:.0f}s (finishing…)"
-            line = f"  {frames[i % len(frames)]}  {label}   {timing}"
+            text = label() if callable(label) else label
+            line = f"  {frames[i % len(frames)]}  {text}   {timing}"
             max_len = max(max_len, len(line))
-            print(f"\r{line}", end="", file=stream, flush=True)
+            # Pad over the remains of a longer previous line (stage labels vary).
+            print(f"\r{line.ljust(max_len)}", end="", file=stream, flush=True)
             i += 1
             thread.join(timeout=0.1)
         # Clear the spinner line.
@@ -273,30 +326,54 @@ def _handle_separate(args: argparse.Namespace) -> int:
 
     # --segment 0 forces a single whole-file pass; otherwise segment long files.
     segment_seconds = args.segment if args.segment and args.segment > 0 else None
+    # The threshold is a level *below* the mix; accept "30" as well as "-30".
+    threshold_db = -abs(args.empty_threshold_db)
+    try:
+        model = resolve_pipeline_model(args.pipeline, args.model)
+    except ValueError as exc:
+        print(f"notegrabber: {exc}", file=sys.stderr)
+        return 2
+
+    stage = {"label": f"separating {input_audio.name}"}
+
+    def _on_stage(text: str) -> None:
+        stage["label"] = f"separating {input_audio.name}  ·  {text}"
 
     def _work():
         # Keep the library quiet; we render our own progress.
         return separate_stems(
             input_audio,
             args.out_dir,
-            model=args.model,
+            model=model,
             stems=stems,
             precision=args.precision,
             verbose=False,
             segment_seconds=segment_seconds,
+            pipeline=args.pipeline,
+            vocal_model=args.vocal_model,
+            drop_empty=not args.keep_empty,
+            empty_threshold_db=threshold_db,
+            on_stage=_on_stage,
         )
 
-    eta = estimate_separation_seconds(read_audio_duration(input_audio))
+    include_demucs = stems is None or any(s not in ("vocals", BAND_STEM) for s in stems)
+    eta = estimate_separation_seconds(
+        read_audio_duration(input_audio), pipeline=args.pipeline, include_demucs=include_demucs
+    )
+    if args.pipeline == PIPELINE_VOCALS_FIRST:
+        description = f"{args.vocal_model} → {model}" if include_demucs else args.vocal_model
+    else:
+        description = model
     started = _time.monotonic()
     try:
         if args.quiet:
             result = _work()
         else:
             eta_note = f"  ·  est. ~{eta:.0f}s" if eta is not None else ""
-            print(f"\n  Separating {input_audio.name}  ·  {args.model}  ·  ~real-time on CPU{eta_note}", file=sys.stderr)
+            print(f"\n  Separating {input_audio.name}  ·  {description}  ·  CPU{eta_note}", file=sys.stderr)
             result = _run_with_spinner(
                 _work,
-                label=f"separating {input_audio.name}",
+                label=lambda: stage["label"],
                 stream=sys.stderr,
                 eta_seconds=eta,
             )
@@ -309,12 +386,29 @@ def _handle_separate(args: argparse.Namespace) -> int:
     if not args.quiet:
         print(f"  ✓ Done in {elapsed:.1f}s  ·  {count} stem{'s' if count != 1 else ''}  →  {result.output_dir}", file=sys.stderr)
         for name, path in result.stem_paths.items():
-            print(f"      {_STEM_ICONS.get(name, '·')}  {name:<7} {path.name}", file=sys.stderr)
+            print(f"      {_STEM_ICONS.get(name, '·')}  {name:<7} {path.name}{_level_note(result, name)}", file=sys.stderr)
+        for name in result.dropped_stems:
+            print(
+                f"      ✗  {name:<7} empty{_level_note(result, name)}, removed (--keep-empty keeps it)",
+                file=sys.stderr,
+            )
+        for name, level in result.stem_levels.items():
+            if level.empty and name in result.stem_paths:
+                print(f"      !  {name:<7} looks empty (kept by --keep-empty)", file=sys.stderr)
         print("", file=sys.stderr)
     # Machine-readable result on stdout (one path per line) for scripting.
     for path in result.stem_paths.values():
         print(path)
     return 0
+
+
+def _level_note(result, name: str) -> str:
+    """`` (-12 dB vs mix)`` for the separation summary, or ``""`` when unmeasured."""
+
+    level = result.stem_levels.get(name)
+    if level is None or level.relative_db is None:
+        return ""
+    return f"  ({level.relative_db:+.0f} dB vs mix)"
 
 
 def _handle_gui(args: argparse.Namespace) -> int:
