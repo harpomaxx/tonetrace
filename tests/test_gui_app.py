@@ -57,6 +57,7 @@ def test_export_remembers_the_chosen_directory_offscreen(tmp_path, monkeypatch) 
     window.state.audio_path = tmp_path / "source.wav"
     window.state.heatmap = object()  # type: ignore[assignment]
     chosen = tmp_path / "exports" / "take.mid"
+    chosen.parent.mkdir()  # a real save dialog only returns existing folders
     monkeypatch.setattr(
         QFileDialog,
         "getSaveFileName",
@@ -73,6 +74,65 @@ def test_export_remembers_the_chosen_directory_offscreen(tmp_path, monkeypatch) 
     window.state.heatmap = None
     window.close()
     app.processEvents()
+
+
+@pytest.mark.gui
+def test_export_falls_back_when_the_remembered_directory_is_gone_offscreen(tmp_path) -> None:
+    """A remembered folder that was deleted, renamed or unmounted is skipped.
+
+    Handing Qt a missing start folder opens the dialog somewhere arbitrary, so
+    the source folder takes over, and the home directory after that.
+    """
+
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtWidgets import QApplication
+    from notegrabber.gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(render_midi=False)
+    gone = tmp_path / "unmounted-drive" / "exports"
+    window._settings.setValue("export/last_directory", str(gone))
+    source_dir = tmp_path / "songs"
+    source_dir.mkdir()
+    window.state.audio_path = source_dir / "riff.wav"
+
+    try:
+        # Remembered folder missing -> beside the source audio.
+        assert window._default_export_path() == source_dir / "riff.tonetrace.mid"
+
+        # Source folder missing too (file moved since it was opened) -> home.
+        window.state.audio_path = tmp_path / "moved" / "riff.wav"
+        assert window._default_export_path() == Path.home() / "riff.tonetrace.mid"
+
+        # Once the remembered folder exists again, it is preferred as before.
+        gone.mkdir(parents=True)
+        assert window._default_export_path() == gone / "riff.tonetrace.mid"
+    finally:
+        window._settings.remove("export/last_directory")
+        window.close()
+        app.processEvents()
+
+
+@pytest.mark.gui
+def test_export_without_a_source_starts_at_home_offscreen() -> None:
+    pytest.importorskip("PySide6")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtWidgets import QApplication
+    from notegrabber.gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(render_midi=False)
+    window._settings.remove("export/last_directory")
+    window.state.audio_path = None
+
+    try:
+        assert window._default_export_path() == Path.home() / "analysis.mid"
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_gui_launcher_parser_documents_backend_without_qt() -> None:
