@@ -2232,11 +2232,35 @@ class MainWindow(QMainWindow):
                 "All files (*)",
             )
         )
-        path, selected_filter = QFileDialog.getSaveFileName(self, "Export", "analysis.mid", filters)
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export", str(self._default_export_path()), filters
+        )
         if not path:
             return
         output = self._resolve_export_path(Path(path), selected_filter)
+        self._settings.setValue("export/last_directory", str(output.parent))
         self._run_export(gui_notes_to_midi(notes), output, len(notes))
+
+    def _default_export_path(self) -> Path:
+        """Start path for the export dialog: ``<source-stem>.tonetrace.mid``.
+
+        The folder is the first one that still exists out of the remembered
+        export folder, the source audio's folder, and the home directory. A
+        remembered folder can vanish between sessions (deleted, renamed, an
+        unmounted drive), and handing Qt a missing folder opens the dialog
+        somewhere arbitrary instead of somewhere useful.
+        """
+
+        source = self.state.audio_path
+        filename = f"{source.stem}.tonetrace.mid" if source is not None else "analysis.mid"
+        candidates: list[Path] = []
+        saved_directory = self._settings.value("export/last_directory", "")
+        if saved_directory:
+            candidates.append(Path(str(saved_directory)).expanduser())
+        if source is not None:
+            candidates.append(source.parent)
+        directory = next((c for c in candidates if c.is_dir()), Path.home())
+        return directory / filename
 
     @staticmethod
     def _resolve_export_path(output: Path, selected_filter: str) -> Path:
